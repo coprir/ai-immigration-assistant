@@ -1,0 +1,330 @@
+// VisaPilot — production database schema (PostgreSQL + Prisma)
+// Run: npx prisma db push  (after setting DATABASE_URL in .env)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Users & profiles ─────────────────────────────────────────────
+
+enum Role {
+  USER
+  LAWYER
+  ADMIN
+  ENTERPRISE_ADMIN
+}
+
+enum Plan {
+  FREE
+  PRO
+  PREMIUM
+  ENTERPRISE
+}
+
+model User {
+  id            String    @id @default(cuid())
+  clerkId       String    @unique // external auth (Clerk)
+  email         String    @unique
+  name          String?
+  role          Role      @default(USER)
+  plan          Plan      @default(FREE)
+  locale        String    @default("en")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime? // GDPR soft-delete; hard purge via scheduled job
+
+  profile       ImmigrationProfile?
+  applications  VisaApplication[]
+  documents     Document[]
+  conversations Conversation[]
+  reminders     Reminder[]
+  bookings      Booking[]
+  reviews       Review[]
+  auditLogs     AuditLog[]
+  subscription  Subscription?
+}
+
+// The AI's persistent context about the user — fed into every prompt.
+model ImmigrationProfile {
+  id               String   @id @default(cuid())
+  userId           String   @unique
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  nationality      String?
+  residenceCountry String?
+  targetCountry    String   @default("CY")
+  purpose          String?  // work | study | nomad | family | invest | asylum
+  occupation       String?
+  monthlyIncomeEur Int?
+  savingsEur       Int?
+  educationLevel   String?
+  hasJobOffer      Boolean  @default(false)
+  familySize       Int      @default(1)
+  currentStatus    String?  // e.g. "visitor", "student permit", "BCS work permit"
+  statusExpiresAt  DateTime?
+  notes            String?  // AI-maintained memory summary
+  updatedAt        DateTime @updatedAt
+}
+
+// ── Visa applications & checklists ───────────────────────────────
+
+enum ApplicationStatus {
+  DRAFT
+  PREPARING_DOCUMENTS
+  READY_TO_SUBMIT
+  SUBMITTED
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  APPEALING
+}
+
+model VisaApplication {
+  id            String            @id @default(cuid())
+  userId        String
+  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  country       String            @default("CY")
+  visaTypeSlug  String            // FK into the versioned knowledge base (VisaType.slug)
+  status        ApplicationStatus @default(DRAFT)
+  submittedAt   DateTime?
+  decisionAt    DateTime?
+  expiresAt     DateTime?         // permit expiry once approved
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  checklistItems ChecklistItem[]
+  documents      Document[]
+  timeline       TimelineEvent[]
+
+  @@index([userId, status])
+}
+
+model ChecklistItem {
+  id            String          @id @default(cuid())
+  applicationId String
+  application   VisaApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  title         String
+  description   String?
+  category      String          // identity | financial | employment | housing | health | legal
+  required      Boolean         @default(true)
+  done          Boolean         @default(false)
+  dueAt         DateTime?
+  aiGenerated   Boolean         @default(true)
+  sortOrder     Int             @default(0)
+}
+
+model TimelineEvent {
+  id            String          @id @default(cuid())
+  applicationId String
+  application   VisaApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  kind          String          // created | docs_complete | submitted | biometrics | decision | renewal_due
+  label         String
+  occurredAt    DateTime        @default(now())
+}
+
+// ── Documents (encrypted at rest, S3/Supabase) ───────────────────
+
+enum DocumentStatus {
+  UPLOADED
+  ANALYZING
+  VALID
+  ISSUES_FOUND
+  EXPIRED
+}
+
+model Document {
+  id            String           @id @default(cuid())
+  userId        String
+  user          User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  applicationId String?
+  application   VisaApplication? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  kind          String           // passport | bank_statement | contract | diploma | insurance | other
+  fileName      String
+  storageKey    String           // S3/Supabase object key (server-side encrypted, AES-256)
+  mimeType      String
+  sizeBytes     Int
+  status        DocumentStatus   @default(UPLOADED)
+  // AI analysis output
+  extractedJson Json?            // OCR + structured extraction
+  issues        Json?            // [{severity, message}]
+  summary       String?
+  expiresAt     DateTime?        // e.g. passport expiry detected by AI
+  createdAt     DateTime         @default(now())
+
+  @@index([userId, kind])
+}
+
+// ── AI conversations ─────────────────────────────────────────────
+
+model Conversation {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String    @default("New conversation")
+  country   String    @default("CY")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  messages  Message[]
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String       // user | assistant
+  content        String
+  citations      Json?        // RAG source chunks used for the answer
+  confidence     Float?       // 0..1 confidence score for hallucination guardrails
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+// ── Knowledge base (RAG source of truth, versioned) ──────────────
+
+model VisaType {
+  slug            String   @id // e.g. "cy-digital-nomad"
+  country         String
+  name            String
+  category        String   // work | study | nomad | family | invest | visit | protection
+  summary         String
+  requirementsJson Json    // structured eligibility rules (also drives the checker)
+  documentsJson   Json     // canonical document checklist
+  feesEur         Int?
+  processingDays  Int?
+  validityMonths  Int?
+  renewable       Boolean  @default(true)
+  pathToPR        Boolean  @default(false)
+  sourceUrl       String?
+  version         Int      @default(1)
+  updatedAt       DateTime @updatedAt
+}
+
+// Chunked legal/guide content with embeddings (pgvector in production).
+model KnowledgeChunk {
+  id        String   @id @default(cuid())
+  country   String
+  topic     String
+  title     String
+  content   String
+  sourceUrl String?
+  // store as JSON for portability; switch to vector(1536) + pgvector index in prod
+  embedding Json?
+  version   Int      @default(1)
+  updatedAt DateTime @updatedAt
+
+  @@index([country, topic])
+}
+
+// ── Reminders & notifications ────────────────────────────────────
+
+enum ReminderKind {
+  PERMIT_RENEWAL
+  PASSPORT_EXPIRY
+  APPOINTMENT
+  MISSING_DOCUMENT
+  POLICY_CHANGE
+  CUSTOM
+}
+
+model Reminder {
+  id        String       @id @default(cuid())
+  userId    String
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      ReminderKind
+  title     String
+  body      String?
+  dueAt     DateTime
+  sentAt    DateTime?
+  channel   String       @default("email") // email | push | sms
+  createdAt DateTime     @default(now())
+
+  @@index([dueAt, sentAt])
+}
+
+// ── Lawyer marketplace ───────────────────────────────────────────
+
+model LawyerProfile {
+  id           String    @id @default(cuid())
+  userId       String    @unique // links to a User with role LAWYER
+  displayName  String
+  firm         String?
+  countries    String[]  // jurisdictions served
+  languages    String[]
+  specialties  String[]  // work permits, asylum, investment, family reunification
+  bio          String?
+  hourlyRateEur Int
+  rating       Float     @default(0)
+  reviewCount  Int       @default(0)
+  verified     Boolean   @default(false)
+  bookings     Booking[]
+  reviews      Review[]
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+model Booking {
+  id           String        @id @default(cuid())
+  userId       String
+  user         User          @relation(fields: [userId], references: [id])
+  lawyerId     String
+  lawyer       LawyerProfile @relation(fields: [lawyerId], references: [id])
+  scheduledAt  DateTime
+  durationMin  Int           @default(45)
+  priceEur     Int
+  commissionEur Int          // platform take (15%)
+  status       BookingStatus @default(PENDING)
+  meetingUrl   String?
+  createdAt    DateTime      @default(now())
+}
+
+model Review {
+  id        String        @id @default(cuid())
+  userId    String
+  user      User          @relation(fields: [userId], references: [id])
+  lawyerId  String
+  lawyer    LawyerProfile @relation(fields: [lawyerId], references: [id])
+  rating    Int           // 1..5
+  comment   String?
+  createdAt DateTime      @default(now())
+
+  @@unique([userId, lawyerId])
+}
+
+// ── Billing ──────────────────────────────────────────────────────
+
+model Subscription {
+  id                 String   @id @default(cuid())
+  userId             String   @unique
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  stripeCustomerId   String   @unique
+  stripeSubscriptionId String? @unique
+  plan               Plan     @default(FREE)
+  currentPeriodEnd   DateTime?
+  cancelAtPeriodEnd  Boolean  @default(false)
+  updatedAt          DateTime @updatedAt
+}
+
+// ── Compliance ───────────────────────────────────────────────────
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String   // document.upload, document.view, profile.update, data.export, data.delete...
+  resource  String?
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
